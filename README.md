@@ -6,6 +6,7 @@ An Obsidian plugin for Markdown tables: fix column widths, give cells background
 - **Cell colours.** Right-click a cell and choose **Cell style…**. Apply a background or text colour to the cell, the whole row, the whole column, or a block of selected cells.
 - **Cell alignment.** Align one cell, a row, a column or a block of cells left, centre or right, from the panel or with a key.
 - **Keyboard selection.** Select the current row, the current column or the whole table without the mouse.
+- **A panel that stays with you.** Drag the Cell style panel by its title bar, pin it so it stays open while you select other cells, and open it with a key.
 - **Your own palette.** Each colour section has a Common row you can edit (pencil button: × removes, + adds) and a Recent row with the last five colours you used, custom colours included.
 - **Readable text.** On a custom fill, text turns white on dark colours and near-black on light ones, unless the cell has its own text colour.
 - **Theme aware.** The named colours (red, orange, yellow, green, cyan, blue, purple, pink, gray) are soft tints that follow your light or dark theme.
@@ -29,6 +30,13 @@ Styles live inside the table cells as Obsidian comments, which Reading view hide
 
 Because each style sits in its own cell, it moves with the cell when rows or columns are moved, sorted or inserted, by Obsidian's table editor or by hand. You can also edit the comments directly in Source mode. Without the plugin, the table still renders normally and the comments stay hidden.
 
+## The Cell style panel
+
+- **Open it** by right-clicking a cell and choosing **Cell style…**, or with the command **Toggle cell style panel**. Give that command a key in Settings → Hotkeys: it then opens the panel beside the table, and the same key closes it.
+- **Move it** by dragging its title bar.
+- **Pin it** with the pin button in the title bar. A pinned panel stays open while you work in the note and follows the cells you select, so you can style one group of cells after another. While no table cell is selected it is greyed out. Close it with × or the command. Your choice is remembered.
+- Not pinned, the panel closes when you click somewhere else or press Esc.
+
 ## Keyboard
 
 While the cursor is in a table in Live Preview, these spreadsheet shortcuts work:
@@ -51,7 +59,7 @@ While the cursor is in a table in Live Preview, these spreadsheet shortcuts work
 - On a Mac with more than one input source, macOS itself uses Control + Space to switch between them, so that key never reaches Obsidian. Press Shift + Space twice instead, or give **Select column** a key of your own (see below).
 - These keys are built into the plugin and only work inside a table, so Settings → Hotkeys does not list them.
 
-Every action is also a command: **Align cells left**, **Align cells centre**, **Align cells right**, **Reset cell alignment**, **Select row**, **Select column** and **Select table**. They appear in Settings → Hotkeys without a key; add your own there if you like, and it works next to the built-in one. The alignment commands also work in Source mode; the selection commands need Live Preview.
+Every action is also a command: **Toggle cell style panel**, **Align cells left**, **Align cells centre**, **Align cells right**, **Reset cell alignment**, **Select row**, **Select column** and **Select table**. They appear in Settings → Hotkeys without a key; add your own there if you like, and it works next to the built-in one. The alignment commands also work in Source mode; the selection commands need Live Preview.
 
 ## Installing
 

@@ -671,15 +671,42 @@ function fileRef(app, path, startLine, onApplied) {
 /* Popover                                                             */
 /* ------------------------------------------------------------------ */
 
+/** Keep a box of w x h inside a window of winW x winH, with `pad` to spare. */
+function clampBox(x, y, w, h, winW, winH, pad) {
+  const maxX = Math.max(pad, winW - w - pad);
+  const maxY = Math.max(pad, winH - h - pad);
+  return { x: Math.min(Math.max(pad, x), maxX), y: Math.min(Math.max(pad, y), maxY) };
+}
+
+/**
+ * Where a w x h panel goes so that it sits next to `rect` (a table) without covering it:
+ * right of it, else left of it, else below, else above. null when no side has the room.
+ */
+function placeBeside(rect, w, h, winW, winH, pad, gap) {
+  const y = clampBox(0, rect.top, w, h, winW, winH, pad).y;
+  if (rect.right + gap + w + pad <= winW) return { x: rect.right + gap, y };
+  if (rect.left - gap - w >= pad) return { x: rect.left - gap - w, y };
+  const x = clampBox(rect.left, 0, w, h, winW, winH, pad).x;
+  if (rect.bottom + gap + h + pad <= winH) return { x, y: rect.bottom + gap };
+  if (rect.top - gap - h >= pad) return { x, y: rect.top - gap - h };
+  return null;
+}
+
+// Pinned panel: wait this long after a click or key before reading the new selection.
+const FOLLOW_MS = 60;
+
 class StylePopover {
   /**
-   * opts: { doc, x, y, ref, targets: [{r,c}], tableEl (null in source mode) }
+   * opts: { doc, x, y, ref, targets: [{r,c}], tableEl (null in source mode), colours,
+   *         near (a box to open beside), at ({ x, y }: open exactly here) }
    */
   constructor(plugin, opts) {
     this.plugin = plugin;
     this.doc = opts.doc || activeDocument;
-    this.x = opts.x;
-    this.y = opts.y;
+    this.x = opts.x || 0;
+    this.y = opts.y || 0;
+    this.near = opts.near || null;
+    this.at = opts.at || null;
     this.ref = opts.ref;
     this.targets = opts.targets;
     this.tableEl = opts.tableEl || null;
@@ -695,8 +722,14 @@ class StylePopover {
     this.scope = 'cells';
     this.table = null;
     this.busy = Promise.resolve();
+    this.pinned = !!plugin.settings.pinPanel; // stay open and follow the selected cells
+    this.pinBtn = null;
+    this.idle = false; // pinned, but no table cell is selected right now
+    this.followTimer = 0;
     this.onDocPointer = this.onDocPointer.bind(this);
     this.onKey = this.onKey.bind(this);
+    this.onDocUp = this.onDocUp.bind(this);
+    this.onKeyUp = this.onKeyUp.bind(this);
   }
 
   async open() {
@@ -711,12 +744,23 @@ class StylePopover {
     const el = (this.el = this.doc.body.createDiv({ cls: 'tcs-popover' }));
     el.addEventListener('pointerdown', (e) => e.stopPropagation());
     el.addEventListener('contextmenu', (e) => e.stopPropagation());
+    // A click on a button must not take the focus, and with it the selected cells, out of
+    // the editor. The inputs (width, colour picker) still take it.
+    el.addEventListener('mousedown', (e) => {
+      const t = e.target;
+      if (!t || typeof t.closest !== 'function' || !t.closest('input, textarea, select')) e.preventDefault();
+    });
 
     const head = el.createDiv({ cls: 'tcs-head' });
+    head.addEventListener('pointerdown', (e) => this.startMove(e)); // the title bar moves the panel
     const title = head.createDiv({ cls: 'tcs-title' });
     title.createSpan({ text: this.colours ? 'Cell style' : 'Column width' });
     this.countEl = title.createSpan({ cls: 'tcs-count' });
     const buttons = head.createDiv({ cls: 'tcs-head-buttons' });
+    this.pinBtn = buttons.createDiv({ cls: 'tcs-pin clickable-icon' });
+    setIcon(this.pinBtn, 'pin');
+    this.pinBtn.addEventListener('click', () => this.togglePin());
+    this.showPin();
     if (this.colours) {
       const edit = (this.editBtn = buttons.createDiv({
         cls: 'tcs-edit clickable-icon',
@@ -733,7 +777,7 @@ class StylePopover {
       el.createDiv({ cls: 'tcs-label', text: 'Apply to' });
       const seg = el.createDiv({ cls: 'tcs-seg' });
       for (const [key, label] of [
-        ['cells', this.targets.length > 1 ? 'Selection' : 'Cell'],
+        ['cells', 'Cell'],
         ['row', 'Row'],
         ['column', 'Column'],
       ]) {
@@ -826,6 +870,120 @@ class StylePopover {
     this.refresh();
     this.doc.addEventListener('pointerdown', this.onDocPointer, true);
     this.doc.addEventListener('keydown', this.onKey, true);
+    this.doc.addEventListener('pointerup', this.onDocUp, true);
+    this.doc.addEventListener('keyup', this.onKeyUp, true);
+  }
+
+  /* ---------- pin: stay open and follow the selected cells ---------- */
+
+  showPin() {
+    if (!this.pinBtn) return;
+    this.pinBtn.toggleClass('is-active', this.pinned);
+    this.pinBtn.setAttribute(
+      'aria-label',
+      this.pinned ? 'Pinned: stays open and follows the cells you select. Click to unpin' : 'Pin: keep open while you select other cells'
+    );
+  }
+
+  togglePin() {
+    this.pinned = !this.pinned;
+    this.plugin.settings.pinPanel = this.pinned;
+    this.plugin.saveSettings();
+    this.showPin();
+    if (!this.pinned && this.idle) this.close(); // nothing to act on and no longer following
+  }
+
+  onDocUp(e) {
+    if (this.pinned && this.el && !this.el.contains(e.target)) this.followSoon(e.target);
+  }
+
+  onKeyUp(e) {
+    if (!this.pinned || !this.el || this.el.contains(e.target)) return;
+    const t = e.target;
+    if (t && typeof t.closest === 'function' && t.closest('.markdown-source-view')) this.followSoon(null);
+  }
+
+  /** Read the selection again once Obsidian has dealt with the click or key. */
+  followSoon(hint) {
+    const win = this.doc.defaultView || window;
+    win.clearTimeout(this.followTimer);
+    this.followTimer = win.setTimeout(() => {
+      if (!this.el || !this.pinned) return;
+      const target = this.plugin.panelTarget(hint);
+      this.queue(() => this.retarget(target));
+    }, FOLLOW_MS);
+  }
+
+  /** Point the open panel at other cells. null: no table cell is selected right now. */
+  async retarget(target) {
+    if (!this.el) return;
+    if (!target) {
+      this.setIdle(true);
+      return;
+    }
+    if (target.doc !== this.doc || target.colours !== this.colours || !!target.tableEl !== !!this.tableEl) {
+      // Another kind of table (Reading view, Source mode, another window): the panel has
+      // other controls there, so build it again where it stands.
+      const box = this.el.getBoundingClientRect();
+      const place = target.doc === this.doc ? { at: { x: box.left, y: box.top } } : this.plugin.placeFor(target);
+      this.close();
+      await new StylePopover(this.plugin, Object.assign({}, target, place)).open();
+      return;
+    }
+    this.ref = target.ref;
+    this.targets = target.targets;
+    this.tableEl = target.tableEl || null;
+    this.scopeEl = this.tableEl ? this.tableEl.closest('.view-content') || this.doc.body : null;
+    const table = await this.loadTable();
+    if (!this.el) return;
+    if (!table) {
+      this.setIdle(true);
+      return;
+    }
+    this.table = table;
+    this.setIdle(false);
+  }
+
+  setIdle(idle) {
+    this.idle = !!idle;
+    if (!this.el) return;
+    this.el.toggleClass('is-idle', this.idle);
+    this.refresh();
+  }
+
+  /* ---------- moving the panel by its title bar ---------- */
+
+  startMove(e) {
+    const t = e.target;
+    if (e.button !== 0 || !this.el || (t && typeof t.closest === 'function' && t.closest('.clickable-icon'))) return;
+    const head = e.currentTarget;
+    const box = this.el.getBoundingClientRect();
+    const dx = e.clientX - box.left;
+    const dy = e.clientY - box.top;
+    const move = (ev) => {
+      if (this.el) this.moveTo(ev.clientX - dx, ev.clientY - dy);
+    };
+    const stop = () => {
+      head.removeEventListener('pointermove', move);
+      head.removeEventListener('pointerup', stop);
+      head.removeEventListener('pointercancel', stop);
+      if (this.el) this.el.removeClass('is-moving');
+    };
+    try {
+      head.setPointerCapture(e.pointerId);
+    } catch (err) {
+      /* without capture the panel still follows while the pointer stays on the title bar */
+    }
+    head.addEventListener('pointermove', move);
+    head.addEventListener('pointerup', stop);
+    head.addEventListener('pointercancel', stop);
+    this.el.addClass('is-moving');
+  }
+
+  moveTo(x, y) {
+    const win = this.doc.defaultView || window;
+    const p = clampBox(x, y, this.el.offsetWidth, this.el.offsetHeight, win.innerWidth, win.innerHeight, 8);
+    this.el.setCssStyles({ left: p.x + 'px', top: p.y + 'px' });
   }
 
   /* ---------- colour rows: Common (editable) + Recent (last 5 used) ---------- */
@@ -917,6 +1075,7 @@ class StylePopover {
   }
 
   pick(kind, value, replaces) {
+    if (this.idle) return;
     if (value) {
       this.plugin.rememberUse(kind, value, replaces);
       this.renderRecent(kind);
@@ -982,28 +1141,36 @@ class StylePopover {
     const pad = 8;
     const w = el.offsetWidth;
     const h = el.offsetHeight;
-    let x = this.x;
-    let y = this.y + 6;
-    if (x + w + pad > win.innerWidth) x = win.innerWidth - w - pad;
-    if (y + h + pad > win.innerHeight) y = Math.max(pad, this.y - h - 6);
-    el.setCssStyles({ left: Math.max(pad, x) + 'px', top: Math.max(pad, y) + 'px' });
+    let spot = this.at;
+    if (!spot && this.near) spot = placeBeside(this.near, w, h, win.innerWidth, win.innerHeight, pad, 12);
+    if (!spot) {
+      // At the click or the cursor: just below it, or above when there is no room below.
+      let y = this.y + 6;
+      if (y + h + pad > win.innerHeight) y = this.y - h - 6;
+      spot = { x: this.x, y };
+    }
+    this.moveTo(spot.x, spot.y);
   }
 
   onDocPointer(e) {
-    if (this.el && !this.el.contains(e.target)) this.close();
+    if (this.el && !this.pinned && !this.el.contains(e.target)) this.close();
   }
 
   onKey(e) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      this.close();
-    }
+    if (e.key !== 'Escape') return;
+    // Pinned: Esc belongs to the editor, unless the focus is in the panel itself.
+    if (this.pinned && !(this.el && this.el.contains(e.target))) return;
+    e.preventDefault();
+    e.stopPropagation();
+    this.close();
   }
 
   close() {
     this.doc.removeEventListener('pointerdown', this.onDocPointer, true);
     this.doc.removeEventListener('keydown', this.onKey, true);
+    this.doc.removeEventListener('pointerup', this.onDocUp, true);
+    this.doc.removeEventListener('keyup', this.onKeyUp, true);
+    (this.doc.defaultView || window).clearTimeout(this.followTimer);
     if (this.el) this.el.remove();
     this.el = null;
     if (this.plugin.popover === this) this.plugin.popover = null;
@@ -1052,6 +1219,7 @@ class StylePopover {
   }
 
   async edit(collect) {
+    if (this.idle) return;
     const table = await this.loadTable();
     if (!table) throw new Error('could not find this table any more');
     const changes = collect(table).filter(Boolean);
@@ -1138,7 +1306,8 @@ class StylePopover {
   refresh() {
     if (!this.el || !this.table) return;
     const cells = this.expanded(this.table);
-    this.countEl.setText(!this.colours || cells.length === 1 ? '' : cells.length + ' cells');
+    this.countEl.setText(this.idle ? 'no cell selected' : !this.colours || cells.length === 1 ? '' : cells.length + ' cells');
+    if (this.segButtons.cells) this.segButtons.cells.setText(this.targets.length > 1 ? 'Selection' : 'Cell');
     for (const key of Object.keys(this.segButtons)) this.segButtons[key].toggleClass('is-active', key === this.scope);
     const mark = (row, kind) => {
       if (!row) return;
@@ -1182,6 +1351,7 @@ const DEFAULT_SETTINGS = {
   recentText: [],
   sheetKeys: true, // spreadsheet shortcuts inside Live Preview tables
   sheetKeysHint: false, // true once the one-time explanation has been shown
+  pinPanel: false, // the Cell style panel stays open and follows the selected cells
 };
 
 // "While typing": a space pressed with Shift still held after a capital letter, or within a
@@ -1216,6 +1386,7 @@ function normalizeSettings(s) {
   if (typeof s.strength !== 'number') s.strength = 0.22;
   if (typeof s.sheetKeys !== 'boolean') s.sheetKeys = true;
   s.sheetKeysHint = s.sheetKeysHint === true;
+  s.pinPanel = s.pinPanel === true;
   return s;
 }
 
@@ -1303,6 +1474,12 @@ class TableStylerSettingTab extends PluginSettingTab {
         'and widths. Reading view shows them but only lets you change column widths. Drag the right edge ' +
         'of a column to fix its width; double-click the edge to make it automatic again.',
     });
+    help.createEl('p', {
+      text:
+        'Drag the Cell style panel by its title bar to move it. Pin it (the pin button in its title bar) and it ' +
+        'stays open and follows the cells you select. The command "Toggle cell style panel" opens and closes it ' +
+        'from the keyboard once you give it a key in Settings → Hotkeys.',
+    });
     help.createEl('p', { text: 'Styles are saved in the cell as a hidden comment, for example:' });
     help.createEl('pre', {
       text: '| Name %%{width:160px}%% | Score |\n| --- | --- |\n| Ann %%{bg:yellow; color:red}%% | 12 %%{align:right}%% |',
@@ -1352,17 +1529,30 @@ class TableStylerPlugin extends Plugin {
       })
     );
 
+    // Opens the panel beside the table, or closes it when it is open. (The id is the one the
+    // command had as "Style table cell(s) at cursor", so hotkeys set for it keep working.)
     this.addCommand({
       id: 'style-cells',
-      name: 'Style table cell(s) at cursor',
+      name: 'Toggle cell style panel',
       icon: 'palette',
-      editorCheckCallback: (checking, editor) => {
-        const found = this.tableAtCursor(editor);
-        if (!found) return false;
-        if (!checking) this.openFromEditor(editor, found);
+      checkCallback: (checking) => {
+        if (this.popover && this.popover.el) {
+          if (!checking) this.popover.close();
+          return true;
+        }
+        const target = this.panelTarget(null);
+        if (!target) return false;
+        if (!checking) this.showPanel(target, this.placeFor(target));
         return true;
       },
     });
+
+    // A pinned panel follows the selection; switching note or view changes it without a click.
+    const refollow = () => {
+      if (this.popover && this.popover.pinned) this.popover.followSoon(null);
+    };
+    this.registerEvent(this.app.workspace.on('active-leaf-change', refollow));
+    this.registerEvent(this.app.workspace.on('layout-change', refollow));
 
     this.addCommand({
       id: 'clear-table',
@@ -1837,27 +2027,14 @@ class TableStylerPlugin extends Plugin {
   /* ---------- opening the popover ---------- */
 
   openFromDom(tableEl, cell, evt) {
-    const ref = this.refForTable(tableEl);
-    if (!ref) {
+    const selected = Array.from(tableEl.querySelectorAll('th.is-selected, td.is-selected'));
+    const cells = selected.length > 1 && selected.includes(cell) ? selected : [cell];
+    const target = this.targetFromCells(tableEl, cells);
+    if (!target) {
       new Notice('Table Styler: could not find this table in the note.');
       return;
     }
-    const pos = (c) => ({
-      r: Array.prototype.indexOf.call(tableEl.rows, c.parentElement),
-      c: Array.prototype.indexOf.call(c.parentElement.cells, c),
-    });
-    const selected = Array.from(tableEl.querySelectorAll('th.is-selected, td.is-selected'));
-    const cells = selected.length > 1 && selected.includes(cell) ? selected : [cell];
-    const targets = cells.map(pos).filter((t) => t.r >= 0 && t.c >= 0);
-    new StylePopover(this, {
-      doc: cell.ownerDocument,
-      x: evt.clientX,
-      y: evt.clientY,
-      ref,
-      targets,
-      tableEl,
-      colours: this.allowsColours(tableEl),
-    }).open();
+    this.showPanel(target, { x: evt.clientX, y: evt.clientY });
   }
 
   tableAtCursor(editor) {
@@ -1868,10 +2045,97 @@ class TableStylerPlugin extends Plugin {
   }
 
   openFromEditor(editor, found) {
-    const targets = targetsBetween(found.table, editor.getCursor('from'), editor.getCursor('to'));
-    let x = window.innerWidth / 2 - 140;
-    let y = window.innerHeight / 3;
+    const target = this.targetFromEditor(editor, found);
+    this.showPanel(target, this.placeFor(target));
+  }
+
+  /** Open the panel for `target`, or point an open, pinned panel at it (it stays where it is). */
+  showPanel(target, place) {
+    const open = this.popover;
+    if (open && open.el && open.pinned) {
+      open.queue(() => open.retarget(target));
+      return;
+    }
+    new StylePopover(this, Object.assign({}, target, place)).open();
+  }
+
+  /** A panel target for cells of a rendered table (Live Preview or Reading view), or null. */
+  targetFromCells(tableEl, cells) {
+    const ref = this.refForTable(tableEl);
+    if (!ref) return null;
+    const index = (list, item) => Array.prototype.indexOf.call(list, item);
+    const targets = cells
+      .filter((c) => c && c.parentElement && tableEl.contains(c))
+      .map((c) => ({ r: index(tableEl.rows, c.parentElement), c: index(c.parentElement.cells, c) }))
+      .filter((t) => t.r >= 0 && t.c >= 0);
+    if (!targets.length) return null;
+    return { doc: tableEl.ownerDocument, ref, targets, tableEl, colours: this.allowsColours(tableEl) };
+  }
+
+  /** A panel target for the cursor or selection of an editor, read from the source text. */
+  targetFromEditor(editor, found) {
     const cmv = editor.cm;
+    return {
+      doc: (cmv && cmv.dom && cmv.dom.ownerDocument) || activeDocument,
+      ref: editorRef(editor, found.table.start),
+      targets: targetsBetween(found.table, editor.getCursor('from'), editor.getCursor('to')),
+      tableEl: null,
+      colours: true,
+      editor,
+    };
+  }
+
+  /**
+   * What the Cell style panel acts on right now, or null outside a table:
+   *   Live Preview: the selected cells, else the clicked cell, else the cell with the cursor
+   *   Reading view: the clicked cell (column width only)
+   *   Source mode:  the cursor or selection
+   * `hint` is the element that was clicked, if this follows a click.
+   */
+  panelTarget(hint) {
+    const hit = hint ? this.styleableCell(hint) : null;
+    const active = this.app.workspace.activeEditor;
+    const editor = active && active.editor;
+    // A note in Reading view keeps its (hidden) editor: do not read cells from that one.
+    const editing = !!editor && (typeof active.getMode !== 'function' || active.getMode() === 'source');
+    const live = editing ? this.liveCell(editor) : null;
+
+    let tableEl = hit ? hit.tableEl : null;
+    if (!tableEl && hint && typeof hint.closest === 'function') {
+      // A click on a row or column handle is in the table widget but not in a cell.
+      const box = hint.closest('.cm-table-widget');
+      tableEl = box ? box.querySelector('table[data-tcs-id]') : null;
+    }
+    if (!tableEl && live) tableEl = live.tableEl;
+    if (tableEl && tableEl.isConnected) {
+      const selected = Array.from(tableEl.querySelectorAll('th.is-selected, td.is-selected'));
+      const own = hit ? hit.cell : live && live.tableEl === tableEl ? live.cell.el : null;
+      const cells = selected.length > 1 && (!hit || selected.includes(hit.cell)) ? selected : own ? [own] : [];
+      const target = cells.length ? this.targetFromCells(tableEl, cells) : null;
+      if (target) return target;
+    }
+
+    if (!editing || typeof editor.getCursor !== 'function' || typeof editor.lineCount !== 'function') return null;
+    const found = this.tableAtCursor(editor);
+    if (!found) return null;
+    const target = this.targetFromEditor(editor, found);
+    return target.targets.length ? target : null;
+  }
+
+  /** Where the panel opens when it is not opened by a click: beside the table. */
+  placeFor(target) {
+    if (target.tableEl) {
+      const first = target.targets[0];
+      const row = first && target.tableEl.rows[first.r];
+      const cell = row && row.cells[first.c];
+      const box = (cell || target.tableEl).getBoundingClientRect();
+      return { near: target.tableEl.getBoundingClientRect(), x: box.left, y: box.bottom };
+    }
+    const win = (target.doc && target.doc.defaultView) || window;
+    let x = win.innerWidth / 2 - 140;
+    let y = win.innerHeight / 3;
+    const editor = target.editor;
+    const cmv = editor && editor.cm;
     if (cmv && typeof cmv.coordsAtPos === 'function') {
       try {
         const co = cmv.coordsAtPos(editor.posToOffset(editor.getCursor('to')));
@@ -1883,14 +2147,7 @@ class TableStylerPlugin extends Plugin {
         /* keep the fallback position */
       }
     }
-    new StylePopover(this, {
-      doc: (cmv && cmv.dom && cmv.dom.ownerDocument) || activeDocument,
-      x,
-      y,
-      ref: editorRef(editor, found.table.start),
-      targets,
-      tableEl: null,
-    }).open();
+    return { x, y };
   }
 
   /* ---------- alignment and selection from the keyboard ---------- */
@@ -2243,6 +2500,8 @@ TableStylerPlugin.core = {
   sheetKeyAction,
   sheetKeyLabel,
   spaceStep,
+  clampBox,
+  placeBeside,
   applyLineChanges,
   targetsBetween,
   bgValue,
@@ -2253,6 +2512,7 @@ TableStylerPlugin.core = {
   colorToRgb,
   autoTextColor,
   normalizeSettings,
+  StylePopover,
 };
 
 module.exports = TableStylerPlugin;

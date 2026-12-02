@@ -240,6 +240,21 @@ function run(argv) {
   eq('spaceStep: a block -> full rows', nextStep(boundsOf(1, 2, 1, 1), cursorCell, 3, 2), ['row', false]);
   eq('spaceStep: one-row table never asks for a one-cell column', nextStep(boundsOf(0, 0, 0, 2), { row: 0, col: 1 }, 0, 2), ['row', true]);
   eq('spaceStep: no cursor cell -> row', nextStep(boundsOf(2, 2, 0, 2), null, 3, 2), ['row', false]);
+
+  // Cell style panel: staying inside the window, and opening beside the table
+  const spotOf = (p) => (p ? [p.x, p.y] : null);
+  eq('clampBox: a free spot is kept', spotOf(C.clampBox(100, 50, 284, 400, 1200, 800, 8)), [100, 50]);
+  eq('clampBox: pushed back from the right and bottom edge', spotOf(C.clampBox(1100, 700, 284, 400, 1200, 800, 8)), [908, 392]);
+  eq('clampBox: pushed back from the left and top edge', spotOf(C.clampBox(-50, -20, 284, 400, 1200, 800, 8)), [8, 8]);
+  eq('clampBox: a panel taller than the window starts at the top', spotOf(C.clampBox(100, 300, 284, 900, 1200, 800, 8)), [100, 8]);
+  const boxOf = (left, top, right, bottom) => ({ left, top, right, bottom });
+  eq('placeBeside: right of the table', spotOf(C.placeBeside(boxOf(300, 200, 700, 400), 284, 400, 1200, 800, 8, 12)), [712, 200]);
+  eq('placeBeside: left when the right has no room', spotOf(C.placeBeside(boxOf(400, 200, 1100, 400), 284, 400, 1200, 800, 8, 12)), [104, 200]);
+  eq('placeBeside: below a table as wide as the window', spotOf(C.placeBeside(boxOf(40, 100, 1150, 300), 284, 400, 1200, 800, 8, 12)), [40, 312]);
+  eq('placeBeside: above when there is no room below', spotOf(C.placeBeside(boxOf(40, 450, 1150, 700), 284, 400, 1200, 800, 8, 12)), [40, 38]);
+  eq('placeBeside: no room on any side', C.placeBeside(boxOf(40, 100, 1150, 700), 284, 400, 1200, 800, 8, 12), null);
+  eq('placeBeside: a table scrolled above the window keeps the panel in view', spotOf(C.placeBeside(boxOf(300, -500, 700, 300), 284, 400, 1200, 800, 8, 12)), [712, 8]);
+  eq('settings: the panel is not pinned by default', [C.normalizeSettings({}).pinPanel, C.normalizeSettings({ pinPanel: true }).pinPanel, C.normalizeSettings({ pinPanel: 'yes' }).pinPanel], [false, true, false]);
   out.push(fails ? fails + ' FAILED' : 'all passed');
   return out.join('\n');
 }

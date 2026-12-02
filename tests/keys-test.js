@@ -30,7 +30,12 @@ function run(argv) {
   function world(lines, at) {
     const w = { lines: lines.slice(), dispatched: 0, selected: null };
     const box = { contains: (t) => t === w.target };
-    const tableEl = { isConnected: true, rows: [], contains: () => true, closest: (sel) => (sel === '.cm-table-widget' ? box : null) };
+    const tableEl = {
+      isConnected: true, rows: [], contains: () => true, dataset: { tcsId: '1' }, ownerDocument: { name: 'doc' },
+      closest: (sel) => (sel === '.cm-table-widget' ? box : null),
+      querySelectorAll: () => w.widget.selectedCells.map((c) => c.el),
+    };
+    w.tableEl = tableEl;
     const rows = [];
     lines.filter((l, i) => i !== 1).forEach((l, r) => {
       const tr = { cells: [] };
@@ -38,6 +43,7 @@ function run(argv) {
       const row = [];
       for (let c = 0; c < n; c++) {
         const el = { parentElement: tr };
+        el.closest = (sel) => (sel === 'td, th' ? el : sel === 'table' ? tableEl : null);
         tr.cells.push(el);
         row.push({ row: r, col: c, el });
       }
@@ -77,6 +83,7 @@ function run(argv) {
     self.typed = null;
     self.app = { workspace: { activeEditor: { editor: w.editor } } };
     self.liveSource = () => ({ view: w.view, table: P.core.parseTableAt({ count: w.lines.length, get: (i) => w.lines[i] }, 0) });
+    self.refForTable = () => ({ startLine: 0, load: async () => ({ count: w.lines.length, get: (i) => w.lines[i] }) });
     w.plugin = self;
     w.key = (key, code, mods) => self.onSheetKey(Object.assign(
       { key, code, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, target: w.target, keyCode: 0 }, mods || {}));
@@ -185,6 +192,97 @@ function run(argv) {
   w.plugin.runAlign(w.plugin.alignTargets(w.editor), null);
   eq('reset command removes it', w.lines, T);
   eq('select command', [w.plugin.canSelect(w.plugin.liveCell(w.editor)), w.plugin.selectCells(w.plugin.liveCell(w.editor), 'column'), w.selected], [true, true, [0, 2, 2, 2]]);
+
+  // Cell style panel: which cells it acts on
+  const rc = (t) => (t ? t.targets.map((x) => [x.r, x.c]) : null);
+  w = world(T, [2, 1]);
+  let pt = w.plugin.panelTarget(null);
+  eq('panel target: the cell with the cursor', [rc(pt), pt.colours, pt.tableEl === w.tableEl, pt.doc.name], [[[2, 1]], true, true, 'doc']);
+  w.key(' ', 'Space', { shiftKey: true });
+  eq('panel target: the selected row', rc(w.plugin.panelTarget(null)), [[2, 0], [2, 1], [2, 2]]);
+  eq('panel target: a click on a selected cell keeps the selection', rc(w.plugin.panelTarget(w.widget.getCellAt(2, 0).el)), [[2, 0], [2, 1], [2, 2]]);
+  eq('panel target: a click on a cell outside the selection is that cell', rc(w.plugin.panelTarget(w.widget.getCellAt(0, 2).el)), [[0, 2]]);
+  w = world(T, [1, 0]);
+  eq('panel target: a clicked cell wins over the cursor cell', rc(w.plugin.panelTarget(w.widget.getCellAt(2, 2).el)), [[2, 2]]);
+  eq('panel target: a click outside any table falls back to the cursor cell', rc(w.plugin.panelTarget({ closest: () => null })), [[1, 0]]);
+  w.plugin.app.workspace.activeEditor = { editor: { editorComponent: { tableCell: null } } };
+  eq('panel target: cursor outside a table', w.plugin.panelTarget(null), null);
+  w = world(T, [1, 0]);
+  w.plugin.app.workspace.activeEditor.getMode = () => 'preview';
+  eq('panel target: a note in Reading view does not use its hidden editor', w.plugin.panelTarget(null), null);
+  eq('panel target: but a clicked cell there still counts', rc(w.plugin.panelTarget(w.widget.getCellAt(1, 1).el)), [[1, 1]]);
+  w = world(T, [1, 0]);
+  w.plugin.refForTable = () => null;
+  eq('panel target: a table that cannot be found in the note', w.plugin.panelTarget(null), null);
+
+  // Cell style panel: pinned, it stays open and follows; unpinned, it behaves as before
+  const fakeEl = () => {
+    const el = { classes: {}, inside: { panel: true } };
+    el.contains = (t) => t === el.inside;
+    el.toggleClass = (name, on) => { el.classes[name] = !!on; };
+    return el;
+  };
+  const panel = (pinned) => {
+    const ww = world(T, [1, 1]);
+    ww.plugin.settings.pinPanel = pinned;
+    const pop = new P.core.StylePopover(ww.plugin, Object.assign({ doc: ww.tableEl.ownerDocument, x: 10, y: 10 }, ww.plugin.panelTarget(null)));
+    pop.el = fakeEl();
+    pop.refreshed = 0;
+    pop.refresh = () => { pop.refreshed++; };
+    pop.closed = 0;
+    pop.close = () => { pop.closed++; };
+    pop.followed = [];
+    pop.followSoon = (hint) => { pop.followed.push(hint); };
+    ww.pop = pop;
+    return ww;
+  };
+  const outside = { other: true };
+  w = panel(false);
+  w.pop.onDocPointer({ target: outside });
+  eq('unpinned: a click outside closes the panel', w.pop.closed, 1);
+  w.pop.onDocUp({ target: outside });
+  w.pop.onKeyUp({ target: { closest: () => ({}) } });
+  eq('unpinned: it does not follow', w.pop.followed, []);
+  let escaped = 0;
+  w.pop.onKey({ key: 'Escape', target: outside, preventDefault() { escaped++; }, stopPropagation() {} });
+  eq('unpinned: Esc closes it', [w.pop.closed, escaped], [2, 1]);
+  w = panel(true);
+  w.pop.onDocPointer({ target: outside });
+  eq('pinned: a click outside keeps it open', w.pop.closed, 0);
+  w.pop.onDocUp({ target: outside });
+  w.pop.onDocUp({ target: w.pop.el.inside });
+  eq('pinned: a click outside is followed, a click in the panel is not', w.pop.followed, [outside]);
+  w.pop.onKeyUp({ target: { closest: (sel) => (sel === '.markdown-source-view' ? {} : null) } });
+  w.pop.onKeyUp({ target: { closest: () => null } });
+  w.pop.onKeyUp({ target: w.pop.el.inside });
+  eq('pinned: a key in the editor is followed, other keys are not', w.pop.followed.length, 2);
+  w.pop.onKey({ key: 'Escape', target: outside, preventDefault() { escaped++; }, stopPropagation() {} });
+  eq('pinned: Esc in the editor is left to the editor', [w.pop.closed, escaped], [0, 1]);
+  w.pop.onKey({ key: 'Escape', target: w.pop.el.inside, preventDefault() { escaped++; }, stopPropagation() {} });
+  eq('pinned: Esc inside the panel closes it', [w.pop.closed, escaped], [1, 2]);
+  w = panel(true);
+  w.pop.retarget(null);
+  eq('pinned: no cell selected makes the panel wait', [w.pop.idle, w.pop.el.classes['is-idle'], w.pop.refreshed], [true, true, 1]);
+  w.pop.pick('bg', 'red');
+  eq('waiting: a colour click changes nothing', [w.dispatched, w.lines], [0, T]);
+  w.key(' ', 'Space', { shiftKey: true });
+  w.pop.retarget(w.plugin.panelTarget(null));
+  eq('pinned: the panel takes over the newly selected cells', w.pop.targets.map((x) => [x.r, x.c]), [[1, 0], [1, 1], [1, 2]]);
+  w = panel(true);
+  w.pop.retarget(null);
+  w.pop.togglePin();
+  eq('unpinning a waiting panel closes it, and the choice is saved', [w.pop.pinned, w.plugin.settings.pinPanel, w.pop.closed, w.saved], [false, false, 1, 1]);
+  w = panel(false);
+  w.pop.togglePin();
+  eq('pinning keeps it open, and the choice is saved', [w.pop.pinned, w.plugin.settings.pinPanel, w.pop.closed, w.saved], [true, true, 0, 1]);
+
+  // An open, pinned panel is reused; otherwise a new one is opened
+  w = panel(true);
+  w.plugin.popover = w.pop;
+  let again = null;
+  w.pop.queue = (fn) => { again = fn; };
+  w.plugin.showPanel({ targets: [] }, {});
+  eq('showPanel: a pinned panel is pointed at the new cells', typeof again, 'function');
 
   // Registration: our handler goes in front of Obsidian's hotkeys and is removed on unload
   const first = { func: 'obsidian hotkeys' };
