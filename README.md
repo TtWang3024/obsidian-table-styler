@@ -28,13 +28,15 @@ Because each style sits in its own cell, it moves with the cell when rows or col
 
 ## Installing
 
-Until the plugin is in the community list, install it by hand:
+Table Styler is in Obsidian's community plugin list:
 
-1. Download `main.js`, `manifest.json` and `styles.css` from the latest release (or from this repository).
-2. Put them in `<your vault>/.obsidian/plugins/table-styler/`.
-3. In Obsidian, open Settings → Community plugins, refresh the list and enable **Table Styler**.
+1. In Obsidian, open Settings → Community plugins and choose **Browse**.
+2. Search for **Table Styler**.
+3. Choose **Install**, then **Enable**.
 
-With the [BRAT](https://github.com/TfTHacker/obsidian42-brat) plugin you can instead add `TtWang3024/obsidian-table-styler` as a beta plugin.
+If community plugins are still turned off in your vault, Obsidian asks you to turn them on first.
+
+To install it by hand instead, download `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/TtWang3024/obsidian-table-styler/releases/latest), put them in `<your vault>/.obsidian/plugins/table-styler/`, then enable **Table Styler** under Settings → Community plugins.
 
 ## Settings
 
