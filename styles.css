@@ -33,6 +33,25 @@ th[data-tcs-w] {
 }
 
 /*
+ * Alignment of a single cell. Obsidian aligns cells with ".markdown-rendered td[align=...]";
+ * the repeated attribute makes these rules a little more specific than that, with no forced rule.
+ */
+:is(td, th)[data-tcs-align='left'],
+.markdown-rendered :is(td, th)[data-tcs-align='left'][data-tcs-align] {
+  text-align: left;
+}
+
+:is(td, th)[data-tcs-align='center'],
+.markdown-rendered :is(td, th)[data-tcs-align='center'][data-tcs-align] {
+  text-align: center;
+}
+
+:is(td, th)[data-tcs-align='right'],
+.markdown-rendered :is(td, th)[data-tcs-align='right'][data-tcs-align] {
+  text-align: right;
+}
+
+/*
  * Column edge: drag to resize, double-click for automatic width. Live Preview gives
  * table cells a text cursor with a fairly specific rule, hence the longer selectors.
  */
@@ -194,6 +213,18 @@ body.tcs-resizing .markdown-source-view.mod-cm6 .cm-table-widget :is(th, td, th 
   background: var(--background-primary);
   color: var(--text-normal);
   box-shadow: var(--shadow-s);
+}
+
+/* Alignment row: three icon buttons and "Auto". */
+.tcs-align-row button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tcs-align-row .svg-icon {
+  width: 16px;
+  height: 16px;
 }
 
 /* Every colour row is a 6-column grid, so the rows line up neatly. */

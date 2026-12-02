@@ -12,6 +12,8 @@
  * - bg / color: a palette name (red, orange, yellow, green, cyan, blue, purple, pink, gray),
  *   which follows the light or dark theme, or any CSS colour such as #e0f2fe.
  * - width: only read from the header cell; it fixes the width of the whole column.
+ * - align: left, center or right for this one cell. A whole column uses Markdown's own
+ *   alignment row (:--- / :---: / ---:) instead, so no token is needed for it.
  *
  * Because the token sits in the cell itself, it moves with the cell when rows or
  * columns are moved, sorted or inserted, by Obsidian's own table editor or by hand.
@@ -20,7 +22,7 @@
 'use strict';
 
 const obsidian = require('obsidian');
-const { Plugin, Menu, MarkdownView, Notice, PluginSettingTab, Setting, TFile, setIcon } = obsidian;
+const { Plugin, Menu, MarkdownView, Notice, Platform, PluginSettingTab, Setting, TFile, setIcon } = obsidian;
 
 let cmView = null;
 try {
@@ -60,8 +62,25 @@ const KEY_ALIASES = {
   fg: 'color',
   width: 'width',
   w: 'width',
+  align: 'align',
+  'text-align': 'align',
 };
-const KEY_ORDER = ['bg', 'color', 'width'];
+const KEY_ORDER = ['bg', 'color', 'align', 'width'];
+
+const ALIGN_WORDS = {
+  left: 'left',
+  start: 'left',
+  center: 'center',
+  centre: 'center',
+  middle: 'center',
+  right: 'right',
+  end: 'right',
+};
+
+/** 'left' | 'center' | 'right', or null for anything else. */
+function alignValue(v) {
+  return ALIGN_WORDS[String(v || '').trim().toLowerCase()] || null;
+}
 
 function parseDecls(body) {
   const out = {};
@@ -259,7 +278,8 @@ function parseTableAt(src, start) {
   const headText = src.get(start);
   const head = cellRanges(headText);
   if (!head) return null;
-  const delim = isDelimiterRow(src.get(start + 1));
+  const delimText = src.get(start + 1);
+  const delim = isDelimiterRow(delimText);
   if (!delim) return null;
   const rows = [{ line: start, text: headText, cells: head }];
   for (let i = start + 2; i < src.count; i++) {
@@ -270,7 +290,37 @@ function parseTableAt(src, start) {
     rows.push({ line: i, text, cells });
   }
   for (const row of rows) row.styles = row.cells.map((c) => readCell(row.text.slice(c.cs, c.ce)));
-  return { start, delimLine: start + 1, end: rows[rows.length - 1].line, columns: delim.length, rows };
+  return {
+    start,
+    delimLine: start + 1,
+    end: rows[rows.length - 1].line,
+    columns: delim.length,
+    rows,
+    // Markdown's own column alignment, from the :--- row: 'left' | 'center' | 'right' | null.
+    aligns: delim.map((c) => delimAlign(delimText.slice(c.cs, c.ce))),
+    delim: { text: delimText, cells: delim },
+  };
+}
+
+function delimAlign(text) {
+  const left = text.startsWith(':');
+  const right = text.endsWith(':');
+  if (left && right) return 'center';
+  if (right) return 'right';
+  return left ? 'left' : null;
+}
+
+/** Edit that sets Markdown's own alignment of column `c` (null: no alignment), or null if unchanged. */
+function delimEdit(table, c, align) {
+  const cell = table.delim && table.delim.cells[c];
+  if (!cell) return null;
+  const old = table.delim.text.slice(cell.cs, cell.ce);
+  const before = align === 'left' || align === 'center' ? ':' : '';
+  const after = align === 'right' || align === 'center' ? ':' : '';
+  // Keep the cell as wide as it was where possible, so the table's layout in the note stays put.
+  const dashes = '-'.repeat(Math.max(1, old.length - before.length - after.length));
+  const insert = before + dashes + after;
+  return insert === old ? null : { line: table.delimLine, from: cell.cs, to: cell.ce, insert };
 }
 
 /** All tables that start inside [from, to], in order. */
@@ -313,6 +363,46 @@ function cellEdit(table, r, c, mutate) {
   const insert = writeCell(oldText, style);
   if (insert === oldText) return null;
   return { line: row.line, from: cell.cs, to: cell.ce, insert };
+}
+
+/**
+ * Edits that align the cells in `targets` ([{ r, c }]): 'left' | 'center' | 'right', or null
+ * to go back to the default.
+ *
+ * A column that is covered from top to bottom uses Markdown's own column alignment (the
+ * :--- row), which other Markdown apps understand too. Any other cell gets an `align` key
+ * in its own token, and only when it differs from its column.
+ */
+function alignChanges(table, targets, align) {
+  const want = align ? alignValue(align) : null;
+  const picked = new Map(); // column -> Set of rows
+  for (const t of targets) {
+    if (!table.rows[t.r] || !table.rows[t.r].cells[t.c]) continue;
+    if (!picked.has(t.c)) picked.set(t.c, new Set());
+    picked.get(t.c).add(t.r);
+  }
+  const changes = [];
+  for (const [c, rows] of picked) {
+    const all = [];
+    table.rows.forEach((row, r) => {
+      if (row.cells[c]) all.push(r);
+    });
+    const whole = c < table.columns && all.every((r) => rows.has(r));
+    let column = table.aligns[c] || null;
+    if (whole) {
+      changes.push(delimEdit(table, c, want));
+      column = want;
+    }
+    for (const r of whole ? all : rows) {
+      changes.push(
+        cellEdit(table, r, c, (st) => {
+          if (want && want !== column) st.align = want;
+          else delete st.align;
+        })
+      );
+    }
+  }
+  return changes.filter(Boolean).sort((x, y) => x.line - y.line || x.from - y.from);
 }
 
 /** Apply edits to a whole text (used for files that are not open in an editor). */
@@ -370,7 +460,10 @@ function computeLook(table, opts, drag) {
       const bg = st.bg ? bgValue(st.bg, opts.strength) : null;
       let fg = st.color ? fgValue(st.color) : null;
       if (!fg && bg && opts.autoText) fg = autoTextColor(st.bg, opts.resolve);
-      return { bg, fg };
+      const look = { bg, fg };
+      const align = st.align ? alignValue(st.align) : null;
+      if (align) look.align = align;
+      return look;
     })
   );
   return { widths, cells };
@@ -386,11 +479,14 @@ const CELL_VARS = [
   ['fg', 'data-tcs-fg', '--tcs-fg'],
   ['w', 'data-tcs-w', '--tcs-w'],
 ];
+// Alignment has only three values, so the attribute carries it and styles.css needs no variable.
+const ALIGN_ATTR = 'data-tcs-align';
+const STYLED_CELLS = '[data-tcs-bg], [data-tcs-fg], [data-tcs-w], [' + ALIGN_ATTR + ']';
 
 /** What we last wrote to each cell, so a check never rewrites (and never loops on) equal values. */
 const appliedLook = new WeakMap();
 
-/** Bring one cell in line with `want` ({ bg, fg, w }). Returns true when something changed. */
+/** Bring one cell in line with `want` ({ bg, fg, w, align }). Returns true when something changed. */
 function setCellLook(cell, want) {
   let last = appliedLook.get(cell);
   if (!last) {
@@ -417,6 +513,16 @@ function setCellLook(cell, want) {
     }
     last[key] = value;
   }
+  const align = want.align || null;
+  if (align) {
+    if (cell.getAttribute(ALIGN_ATTR) !== align) {
+      cell.setAttribute(ALIGN_ATTR, align);
+      changed = true;
+    }
+  } else if (cell.hasAttribute(ALIGN_ATTR)) {
+    cell.removeAttribute(ALIGN_ATTR);
+    changed = true;
+  }
   return changed;
 }
 
@@ -425,7 +531,69 @@ function clearCellLook(cell) {
     cell.removeAttribute(attr);
     cell.style.removeProperty(prop);
   }
+  cell.removeAttribute(ALIGN_ATTR);
   appliedLook.delete(cell);
+}
+
+/* ------------------------------------------------------------------ */
+/* Spreadsheet shortcuts (pure part)                                   */
+/* ------------------------------------------------------------------ */
+
+const SHEET_KEYS = { a: 'select-table', l: 'align-left', e: 'align-center', r: 'align-right' };
+
+/**
+ * Which spreadsheet action a key press stands for, or null. `mac` picks Cmd instead of Ctrl.
+ *   Shift+Space: row (again: column, table)    Ctrl+Space: column    Mod+A: table
+ *   Mod+L / Mod+E / Mod+R: align
+ * Alt is never part of it (Option types characters on a Mac; AltGr is Ctrl+Alt on Windows).
+ */
+function sheetKeyAction(e, mac) {
+  if (!e || e.altKey) return null;
+  if (e.code === 'Space' || e.key === ' ') {
+    if (e.shiftKey && !e.ctrlKey && !e.metaKey) return 'select-row';
+    if (e.ctrlKey && !e.shiftKey && !e.metaKey) return 'select-column';
+    return null;
+  }
+  const mod = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  if (!mod || e.shiftKey) return null;
+  let k = typeof e.key === 'string' ? e.key.toLowerCase() : '';
+  // On a non-Latin keyboard layout the key is not a-z; fall back to the physical key.
+  if (!/^[a-z]$/.test(k)) k = /^Key[A-Z]$/.test(e.code || '') ? e.code.slice(3).toLowerCase() : '';
+  return SHEET_KEYS[k] || null;
+}
+
+/**
+ * What Shift+Space selects next. Pressed again on the row of the cursor cell it moves on to
+ * that cell's column, then to the whole table, then back to the row. This gives every Mac a
+ * key for the column: macOS keeps Control+Space for itself when it has several input sources.
+ *   bounds: the current selection { minRow, maxRow, minCol, maxCol }, or null
+ *   cell:   the cell with the cursor { row, col }
+ * Returns { what: 'row' | 'column', fresh }; fresh means "start again from the cursor cell".
+ */
+function spaceStep(bounds, cell, lastRow, lastCol) {
+  if (!bounds || !cell) return { what: 'row', fresh: false };
+  const allCols = bounds.minCol === 0 && bounds.maxCol === lastCol;
+  const allRows = bounds.minRow === 0 && bounds.maxRow === lastRow;
+  const ownRow = bounds.minRow === cell.row && bounds.maxRow === cell.row;
+  if (allCols && allRows) return { what: 'row', fresh: true }; // table -> row
+  if (allCols && ownRow) return { what: 'column', fresh: true }; // row -> column
+  return { what: 'row', fresh: false }; // a column grows to the table, a block to full rows
+}
+
+const SHEET_ACTION_TEXT = {
+  'select-row': 'selects the row',
+  'select-column': 'selects the column',
+  'select-table': 'selects the whole table',
+  'align-left': 'aligns the cell to the left',
+  'align-center': 'centres the cell',
+  'align-right': 'aligns the cell to the right',
+};
+
+function sheetKeyLabel(action, mac) {
+  if (action === 'select-row') return 'Shift+Space';
+  if (action === 'select-column') return 'Ctrl+Space';
+  const letter = Object.keys(SHEET_KEYS).find((k) => SHEET_KEYS[k] === action) || '';
+  return (mac ? '⌘' : 'Ctrl+') + letter.toUpperCase();
 }
 
 /* ------------------------------------------------------------------ */
@@ -518,6 +686,7 @@ class StylePopover {
     this.scopeEl = this.tableEl ? this.tableEl.closest('.view-content') || this.doc.body : null;
     this.colours = opts.colours !== false; // false in Reading view: widths only
     this.segButtons = {};
+    this.alignButtons = {};
     this.bgRow = null;
     this.fgRow = null;
     this.blocks = {};
@@ -598,6 +767,21 @@ class StylePopover {
       });
 
       this.buildSwatches();
+
+      el.createDiv({ cls: 'tcs-label', text: 'Alignment' });
+      const arow = el.createDiv({ cls: 'tcs-seg tcs-align-row' });
+      for (const [value, label, icon] of [
+        ['left', 'Align left', 'align-left'],
+        ['center', 'Align centre', 'align-center'],
+        ['right', 'Align right', 'align-right'],
+        ['', 'Default alignment', null],
+      ]) {
+        const b = arow.createEl('button', { attr: { 'aria-label': label } });
+        if (icon) setIcon(b, icon);
+        else b.setText('Auto');
+        b.addEventListener('click', () => this.queue(() => this.applyAlign(value || null)));
+        this.alignButtons[value] = b;
+      }
     }
 
     el.createDiv({ cls: 'tcs-label', text: this.colours ? 'Column width' : 'This column' });
@@ -880,6 +1064,24 @@ class StylePopover {
     return this.edit((table) => this.expanded(table).map((t) => cellEdit(table, t.r, t.c, mutate)));
   }
 
+  applyAlign(align) {
+    return this.edit((table) => alignChanges(table, this.expanded(table), align));
+  }
+
+  /** Alignment shared by the covered cells ('' = default), or null when they differ. */
+  commonAlign() {
+    const table = this.table;
+    if (!table) return null;
+    let value;
+    for (const t of this.expanded(table)) {
+      const own = (table.rows[t.r].styles[t.c] || {}).align;
+      const v = (own && alignValue(own)) || table.aligns[t.c] || '';
+      if (value === undefined) value = v;
+      else if (value !== v) return null;
+    }
+    return value === undefined ? null : value;
+  }
+
   applyWidth(width) {
     return this.edit((table) =>
       this.columns().map((c) =>
@@ -947,6 +1149,8 @@ class StylePopover {
     };
     mark(this.bgRow, 'bg');
     mark(this.fgRow, 'color');
+    const align = this.commonAlign();
+    for (const key of Object.keys(this.alignButtons)) this.alignButtons[key].toggleClass('is-active', key === align);
     const cols = this.columns();
     const widths = new Set(cols.map((c) => (this.table.rows[0].styles[c] || {}).width || ''));
     const doc = this.doc;
@@ -976,7 +1180,14 @@ const DEFAULT_SETTINGS = {
   commonText: null,
   recentBg: [],
   recentText: [],
+  sheetKeys: true, // spreadsheet shortcuts inside Live Preview tables
+  sheetKeysHint: false, // true once the one-time explanation has been shown
 };
+
+// "While typing": a space pressed with Shift still held after a capital letter, or within a
+// fast run of keys, is a space and not "select row".
+const TYPING_RUN_MS = 350;
+const TYPING_SHIFT_MS = 1500;
 
 function isColourValue(v) {
   return typeof v === 'string' && (NAMED.has(v) || isSafeColor(v));
@@ -1003,7 +1214,13 @@ function normalizeSettings(s) {
   s.recentText = clean(s.recentText, []).slice(0, RECENT_MAX);
   if (typeof s.autoText !== 'boolean') s.autoText = true;
   if (typeof s.strength !== 'number') s.strength = 0.22;
+  if (typeof s.sheetKeys !== 'boolean') s.sheetKeys = true;
+  s.sheetKeysHint = s.sheetKeysHint === true;
   return s;
+}
+
+function isMac() {
+  return !!(Platform && Platform.isMacOS);
 }
 
 class TableStylerSettingTab extends PluginSettingTab {
@@ -1045,6 +1262,26 @@ class TableStylerSettingTab extends PluginSettingTab {
         })
       );
 
+    const mod = isMac() ? '⌘' : 'Ctrl+';
+    new Setting(containerEl)
+      .setName('Spreadsheet shortcuts in tables')
+      .setDesc(
+        'While the cursor is in a table in Live Preview: Shift+Space selects the row; pressed again it moves on to ' +
+          'the column, and then to the whole table. Ctrl+Space selects the column directly' +
+          (isMac() ? ' (on a Mac with several input sources, macOS keeps that key for itself)' : '') + '. ' +
+          mod + 'A selects the whole table (the first press selects the text of the cell). ' +
+          mod + 'L, ' + mod + 'E and ' + mod + 'R align the selected cells left, centre and right. ' +
+          'While this is on, ' + mod + 'E does not switch to Reading view when the cursor is in a table. ' +
+          'These keys are built in, so Settings → Hotkeys does not list them. ' +
+          'Every action is also a command there, and you can give it a key of your own as well.'
+      )
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.sheetKeys).onChange(async (v) => {
+          this.plugin.settings.sheetKeys = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
     new Setting(containerEl)
       .setName('Colour lists')
       .setDesc(
@@ -1062,13 +1299,13 @@ class TableStylerSettingTab extends PluginSettingTab {
     const help = containerEl.createDiv({ cls: 'tcs-help' });
     help.createEl('p', {
       text:
-        'In Live Preview or Source mode, right-click a table cell and choose "Cell style…" for colours and ' +
-        'widths. Reading view shows the colours but only lets you change column widths. Drag the right edge ' +
+        'In Live Preview or Source mode, right-click a table cell and choose "Cell style…" for colours, alignment ' +
+        'and widths. Reading view shows them but only lets you change column widths. Drag the right edge ' +
         'of a column to fix its width; double-click the edge to make it automatic again.',
     });
     help.createEl('p', { text: 'Styles are saved in the cell as a hidden comment, for example:' });
     help.createEl('pre', {
-      text: '| Name %%{width:160px}%% | Score |\n| --- | --- |\n| Ann %%{bg:yellow; color:red}%% | 12 |',
+      text: '| Name %%{width:160px}%% | Score |\n| --- | --- |\n| Ann %%{bg:yellow; color:red}%% | 12 %%{align:right}%% |',
     });
   }
 }
@@ -1144,6 +1381,7 @@ class TableStylerPlugin extends Plugin {
                   delete st.bg;
                   delete st.color;
                   delete st.width;
+                  delete st.align;
                 })
               )
             )
@@ -1155,13 +1393,55 @@ class TableStylerPlugin extends Plugin {
         return true;
       },
     });
+
+    // Alignment: the selected cells, or the cell with the cursor (Live Preview and Source mode).
+    for (const [id, name, icon, align] of [
+      ['align-left', 'Align cells left', 'align-left', 'left'],
+      ['align-center', 'Align cells centre', 'align-center', 'center'],
+      ['align-right', 'Align cells right', 'align-right', 'right'],
+      ['align-default', 'Reset cell alignment', 'undo-2', null],
+    ]) {
+      this.addCommand({
+        id,
+        name,
+        icon,
+        editorCheckCallback: (checking, editor) => {
+          const where = this.alignTargets(editor);
+          if (!where) return false;
+          if (!checking) this.runAlign(where, align);
+          return true;
+        },
+      });
+    }
+
+    // Selection: Live Preview only, where Obsidian's table editor can select cells.
+    for (const [id, name, what] of [
+      ['select-row', 'Select row', 'row'],
+      ['select-column', 'Select column', 'column'],
+      ['select-table', 'Select table', 'table'],
+    ]) {
+      this.addCommand({
+        id,
+        name,
+        icon: 'table',
+        editorCheckCallback: (checking, editor) => {
+          const live = this.liveCell(editor);
+          if (!live || !this.canSelect(live)) return false;
+          if (!checking) this.selectCells(live, what);
+          return true;
+        },
+      });
+    }
+
+    this.typed = null; // { at, shift }: the last character key, to tell typing from a shortcut
+    this.installSheetKeys();
   }
 
   onunload() {
     if (this.popover) this.popover.close();
     for (const t of this.refreshTimers) window.clearTimeout(t);
     for (const d of this.openDocuments()) {
-      d.querySelectorAll('[data-tcs-bg], [data-tcs-fg], [data-tcs-w]').forEach((cell) => clearCellLook(cell));
+      d.querySelectorAll(STYLED_CELLS).forEach((cell) => clearCellLook(cell));
       d.querySelectorAll('.tcs-col-edge').forEach((t) => t.removeClass('tcs-col-edge'));
       d.querySelectorAll('table[data-tcs-id]').forEach((t) => t.removeAttribute('data-tcs-id'));
     }
@@ -1269,7 +1549,7 @@ class TableStylerPlugin extends Plugin {
       const lookRow = look.cells[r] || [];
       for (let c = 0; c < cells.length; c++) {
         const cl = lookRow[c] || {};
-        setCellLook(cells[c], { bg: cl.bg, fg: cl.fg, w: look.widths[c] });
+        setCellLook(cells[c], { bg: cl.bg, fg: cl.fg, w: look.widths[c], align: cl.align });
       }
     }
   }
@@ -1613,6 +1893,219 @@ class TableStylerPlugin extends Plugin {
     }).open();
   }
 
+  /* ---------- alignment and selection from the keyboard ---------- */
+
+  /**
+   * The Live Preview table cell that holds the cursor, as Obsidian's own table editor sees it:
+   * { widget, cell, cm, tableEl }, or null. These objects are not part of Obsidian's public
+   * API, so every use below checks that what it needs is really there.
+   */
+  liveCell(editor) {
+    const active = this.app.workspace.activeEditor;
+    const ed = editor || (active && active.editor);
+    const comp = ed && ed.editorComponent;
+    const tc = comp && comp.tableCell;
+    if (!tc || !tc.table || !tc.cell) return null;
+    const widget = tc.table;
+    const tableEl = widget.tableEl;
+    if (!tableEl || !tableEl.isConnected || !tc.cell.el) return null;
+    return { widget, cell: tc.cell, cm: tc.cm || null, tableEl };
+  }
+
+  /** Source of a Live Preview table: { view, table }, or null. */
+  liveSource(tableEl) {
+    const widgetEl = tableEl.closest('.cm-table-widget');
+    const view = widgetEl && this.viewForWidget(widgetEl);
+    if (!view) return null;
+    const line = this.widgetLine(view, widgetEl);
+    if (line < 0) return null;
+    const doc = view.state.doc;
+    const table = this.parseNear({ count: doc.lines, get: (i) => doc.line(i + 1).text }, line);
+    return table ? { view, table } : null;
+  }
+
+  /** Where an alignment command acts: { ref, table, targets }, or null outside a table. */
+  alignTargets(editor, knownLive) {
+    const live = knownLive || this.liveCell(editor);
+    if (live) {
+      const found = this.liveSource(live.tableEl);
+      if (found) {
+        const picked = Array.isArray(live.widget.selectedCells) ? live.widget.selectedCells : [];
+        const cells = picked.length ? picked : [live.cell];
+        const index = (list, item) => Array.prototype.indexOf.call(list, item);
+        const targets = cells
+          .map((cell) => cell && cell.el)
+          .filter((el) => el && el.parentElement && live.tableEl.contains(el))
+          .map((el) => ({ r: index(live.tableEl.rows, el.parentElement), c: index(el.parentElement.cells, el) }))
+          .filter((t) => t.r >= 0 && t.c >= 0);
+        if (targets.length) return { ref: cmRef(found.view, found.table.start), table: found.table, targets };
+      }
+    }
+    if (!editor) return null;
+    const found = this.tableAtCursor(editor);
+    if (!found) return null;
+    return {
+      ref: editorRef(editor, found.table.start),
+      table: found.table,
+      targets: targetsBetween(found.table, editor.getCursor('from'), editor.getCursor('to')),
+    };
+  }
+
+  runAlign(where, align) {
+    const changes = alignChanges(where.table, where.targets, align);
+    if (!changes.length) return;
+    Promise.resolve(where.ref.apply(changes)).catch((e) => {
+      console.error(LOG, e);
+      new Notice('Table Styler: ' + (e && e.message ? e.message : 'edit failed'));
+    });
+  }
+
+  canSelect(live) {
+    const w = live.widget;
+    return typeof w.selectCells === 'function' && typeof w.getCellAt === 'function' && Array.isArray(w.rows) && w.rows.length > 0;
+  }
+
+  tableEdges(w) {
+    return {
+      lastRow: w.rows.length - 1,
+      lastCol: Math.max(0, (Array.isArray(w.alignments) ? w.alignments.length : w.rows[0].length) - 1),
+    };
+  }
+
+  selectionBounds(w) {
+    return typeof w.getSelectionBounds === 'function' ? w.getSelectionBounds() || null : null;
+  }
+
+  /**
+   * Select the row(s), column(s) or whole table around the current selection, or around the
+   * cursor cell alone when `fresh` is set, with the same call Obsidian makes when a row or
+   * column handle is clicked.
+   */
+  selectCells(live, what, fresh) {
+    const w = live.widget;
+    const { lastRow, lastCol } = this.tableEdges(w);
+    let b = fresh ? null : this.selectionBounds(w);
+    if (!b) b = { minRow: live.cell.row, maxRow: live.cell.row, minCol: live.cell.col, maxCol: live.cell.col };
+    let { minRow, maxRow, minCol, maxCol } = b;
+    if (what !== 'column') {
+      minCol = 0;
+      maxCol = lastCol;
+    }
+    if (what !== 'row') {
+      minRow = 0;
+      maxRow = lastRow;
+    }
+    const from = w.getCellAt(minRow, minCol);
+    const to = w.getCellAt(maxRow, maxCol);
+    if (!from || !to || from === to) return false; // one single cell: nothing to select
+    w.selectCells(from, to);
+    return true;
+  }
+
+  /**
+   * Spreadsheet shortcuts. Obsidian sends every key press through app.scope; a handler
+   * registered for "any key" may pass (return nothing) or take the key (return false).
+   */
+  installSheetKeys() {
+    const scope = this.app.scope;
+    if (!scope || typeof scope.register !== 'function') return;
+    const handler = scope.register(null, null, (evt) => {
+      try {
+        return this.onSheetKey(evt);
+      } catch (e) {
+        console.error(LOG, e);
+        return undefined;
+      }
+    });
+    // Obsidian's own hotkeys were registered first and would win (Mod+E switches to Reading
+    // view). Inside a table our shortcut has to be asked first, so move it to the front.
+    const keys = scope.keys;
+    if (Array.isArray(keys) && keys.length > 1 && keys[keys.length - 1] === handler) {
+      keys.pop();
+      keys.unshift(handler);
+    }
+    this.register(() => scope.unregister(handler));
+  }
+
+  onSheetKey(evt) {
+    if (!this.settings.sheetKeys || !evt || evt.defaultPrevented) return undefined;
+    const now = Date.now();
+    if (evt.isComposing || evt.keyCode === 229) {
+      this.typed = { at: now, shift: false }; // an input method is composing text
+      return undefined;
+    }
+    const mac = isMac();
+    const action = sheetKeyAction(evt, mac);
+    if (!action) {
+      const isChar = typeof evt.key === 'string' && evt.key.length === 1 && !evt.ctrlKey && !evt.metaKey && !evt.altKey;
+      if (isChar) this.typed = { at: now, shift: !!evt.shiftKey };
+      return undefined;
+    }
+    const live = this.liveCell();
+    if (!live) return undefined;
+    const box = live.tableEl.closest('.cm-table-widget');
+    if (!box || !evt.target || !box.contains(evt.target)) return undefined; // focus is somewhere else
+
+    let done = false;
+    if (action === 'select-row' || action === 'select-column' || action === 'select-table') {
+      if (!this.canSelect(live)) return undefined;
+      if (action === 'select-row' && this.midTyping(now)) {
+        this.typed = { at: now, shift: true };
+        return undefined; // Shift is still down from typing: this space is a space
+      }
+      if (action === 'select-table' && !this.wantsWholeTable(live)) return undefined;
+      const bounds = this.selectionBounds(live.widget);
+      let step = { what: action.slice('select-'.length), fresh: false };
+      if (action === 'select-row') {
+        const edges = this.tableEdges(live.widget);
+        step = spaceStep(bounds, live.cell, edges.lastRow, edges.lastCol);
+      }
+      // With cells already selected the key stays ours even when nothing changes, so that it
+      // can never type a space into the selection.
+      done = this.selectCells(live, step.what, step.fresh) || !!bounds;
+    } else {
+      const where = this.alignTargets(null, live);
+      if (where) {
+        this.runAlign(where, action.slice('align-'.length));
+        done = true;
+      }
+    }
+    if (!done) return undefined;
+    this.hintSheetKeys(action, mac);
+    return false;
+  }
+
+  midTyping(now) {
+    const t = this.typed;
+    return !!t && (now - t.at < TYPING_RUN_MS || (t.shift && now - t.at < TYPING_SHIFT_MS));
+  }
+
+  /**
+   * Mod+A keeps its usual meaning first (select the text of the cell). It selects the table
+   * when that text is already selected, the cell is empty, or some cells are selected.
+   */
+  wantsWholeTable(live) {
+    const w = live.widget;
+    const picked = Array.isArray(w.selectedCells) ? w.selectedCells.length : 0;
+    if (picked) return picked < w.rows.reduce((n, row) => n + row.length, 0);
+    const state = live.cm && live.cm.state;
+    if (!state) return false;
+    const sel = state.selection.main;
+    return sel.from === 0 && sel.to === state.doc.length;
+  }
+
+  /** Say once what happened, because these keys did something else before. */
+  hintSheetKeys(action, mac) {
+    if (this.settings.sheetKeysHint) return;
+    this.settings.sheetKeysHint = true;
+    this.saveSettings();
+    new Notice(
+      'Table Styler: inside a table, ' + sheetKeyLabel(action, mac) + ' ' + SHEET_ACTION_TEXT[action] +
+        '. You can turn these spreadsheet shortcuts off in Settings → Table Styler.',
+      12000
+    );
+  }
+
   /* ---------- column resizing by dragging the column edge ---------- */
 
   edgeColumn(tableEl, evt) {
@@ -1744,6 +2237,12 @@ TableStylerPlugin.core = {
   findTablesInRange,
   findTableAround,
   cellEdit,
+  delimEdit,
+  alignValue,
+  alignChanges,
+  sheetKeyAction,
+  sheetKeyLabel,
+  spaceStep,
   applyLineChanges,
   targetsBetween,
   bgValue,

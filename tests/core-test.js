@@ -10,7 +10,7 @@ function run(argv) {
   class Base {}
   const stub = {
     Plugin: Base, PluginSettingTab: Base, Setting: Base, MarkdownView: Base, Notice: Base, TFile: Base,
-    Menu: class { showAtMouseEvent() {} }, setIcon() {},
+    Menu: class { showAtMouseEvent() {} }, setIcon() {}, Platform: { isMacOS: true },
   };
   const req = (name) => { if (name === 'obsidian') return stub; throw new Error('no ' + name); };
   const module = { exports: {} };
@@ -159,6 +159,87 @@ function run(argv) {
   eq('edited lists untouched', [custom.commonBg, custom.commonText.length], [['red', '#123456'], 3]);
   const fresh = C.normalizeSettings({});
   eq('fresh defaults', [fresh.commonBg.length, fresh.commonText.length, fresh.commonBg[9], fresh.commonText[9]], [10, 10, 'black', 'white']);
+
+  // Alignment tokens
+  eq('align words', ['Left', 'centre', 'CENTER', 'end', 'justify', ''].map(C.alignValue), ['left', 'center', 'center', 'right', null, null]);
+  eq('read align', C.readCell('x %%{align:right}%%'), { align: 'right' });
+  eq('read text-align alias', C.readCell('x %%{text-align: center}%%'), { align: 'center' });
+  eq('write order', C.writeCell('x', { width: '10px', align: 'center', bg: 'red' }), 'x %%{bg:red; align:center; width:10px}%%');
+
+  // Markdown's own column alignment
+  const AT = ['| A | B | C | D |', '| :-- | :-: | --: | --- |', '| 1 | 2 | 3 | 4 |', '| 5 | 6 %%{bg:red; align:left}%% | 7 | 8 |'];
+  const at = () => C.parseTableAt(S(AT.join('\n')), 0);
+  const aligned = (targets, align) => C.applyLineChanges(AT.join('\n'), C.alignChanges(at(), targets, align)).split('\n');
+  eq('parse column alignment', at().aligns, ['left', 'center', 'right', null]);
+  eq('delimiter keeps its width', [C.delimEdit(at(), 3, 'center').insert, C.delimEdit(at(), 1, null).insert, C.delimEdit(at(), 0, 'left')], [':-:', '---', null]);
+
+  // One cell: a token, and only when it differs from its column
+  eq('align one cell', aligned([{ r: 1, c: 3 }], 'right')[2], '| 1 | 2 | 3 | 4 %%{align:right}%% |');
+  eq('align one cell, other lines untouched', aligned([{ r: 1, c: 3 }], 'right').filter((l, i) => i !== 2), AT.filter((l, i) => i !== 2));
+  eq('same as its column: no token', aligned([{ r: 1, c: 0 }], 'left'), AT);
+  eq('back to the column: token removed, colour kept', aligned([{ r: 2, c: 1 }], 'center')[3], '| 5 | 6 %%{bg:red}%% | 7 | 8 |');
+  eq('reset one cell', aligned([{ r: 2, c: 1 }], null)[3], '| 5 | 6 %%{bg:red}%% | 7 | 8 |');
+  eq('reset a cell that has no token', aligned([{ r: 1, c: 2 }], null), AT);
+
+  // A whole column: the alignment row, and the cells lose their own alignment
+  const colCells = (c) => [0, 1, 2].map((r) => ({ r, c }));
+  eq('align whole column', aligned(colCells(1), 'right'), ['| A | B | C | D |', '| :-- | --: | --: | --- |', '| 1 | 2 | 3 | 4 |', '| 5 | 6 %%{bg:red}%% | 7 | 8 |']);
+  eq('reset whole column', aligned(colCells(2), null)[1], '| :-- | :-: | --- | --- |');
+  eq('column minus one row is not a whole column', aligned(colCells(3).slice(1), 'center'), ['| A | B | C | D |', '| :-- | :-: | --: | --- |', '| 1 | 2 | 3 | 4 %%{align:center}%% |', '| 5 | 6 %%{bg:red; align:left}%% | 7 | 8 %%{align:center}%% |']);
+  const wholeT = [];
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 4; c++) wholeT.push({ r, c });
+  eq('align whole table', aligned(wholeT, 'center'), ['| A | B | C | D |', '| :-: | :-: | :-: | :-: |', '| 1 | 2 | 3 | 4 |', '| 5 | 6 %%{bg:red}%% | 7 | 8 |']);
+  eq('row across differently aligned columns', aligned([0, 1, 2, 3].map((c) => ({ r: 1, c })), 'center')[2], '| 1 %%{align:center}%% | 2 | 3 %%{align:center}%% | 4 %%{align:center}%% |');
+  eq('targets outside the table are ignored', aligned([{ r: 9, c: 0 }, { r: 1, c: 9 }], 'center'), AT);
+
+  // The look of an aligned cell
+  const lookA = C.computeLook(at(), { strength: 0.2, autoText: true }, null);
+  eq('look carries the alignment', [lookA.cells[2][1].align, 'align' in lookA.cells[1][0]], ['left', false]);
+  eq('look ignores a bad alignment', 'align' in C.computeLook(C.parseTableAt(S('| a |\n| - |\n| b %%{align:sideways}%% |'), 0), { strength: 0.2 }, null).cells[1][0], false);
+
+  // Spreadsheet shortcuts
+  const kd = (key, code, mods) => Object.assign({ key, code, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false }, mods || {});
+  eq('mac keys', [
+    C.sheetKeyAction(kd('e', 'KeyE', { metaKey: true }), true),
+    C.sheetKeyAction(kd('l', 'KeyL', { metaKey: true }), true),
+    C.sheetKeyAction(kd('r', 'KeyR', { metaKey: true }), true),
+    C.sheetKeyAction(kd('a', 'KeyA', { metaKey: true }), true),
+    C.sheetKeyAction(kd(' ', 'Space', { shiftKey: true }), true),
+    C.sheetKeyAction(kd(' ', 'Space', { ctrlKey: true }), true),
+  ], ['align-center', 'align-left', 'align-right', 'select-table', 'select-row', 'select-column']);
+  eq('windows keys', [
+    C.sheetKeyAction(kd('e', 'KeyE', { ctrlKey: true }), false),
+    C.sheetKeyAction(kd('a', 'KeyA', { ctrlKey: true }), false),
+    C.sheetKeyAction(kd(' ', 'Space', { ctrlKey: true }), false),
+    C.sheetKeyAction(kd('e', 'KeyE', { metaKey: true }), false),
+  ], ['align-center', 'select-table', 'select-column', null]);
+  eq('keys that are not shortcuts', [
+    C.sheetKeyAction(kd('e', 'KeyE', { ctrlKey: true }), true),
+    C.sheetKeyAction(kd('E', 'KeyE', { metaKey: true, shiftKey: true }), true),
+    C.sheetKeyAction(kd('e', 'KeyE', { metaKey: true, altKey: true }), true),
+    C.sheetKeyAction(kd(' ', 'Space'), true),
+    C.sheetKeyAction(kd(' ', 'Space', { shiftKey: true, ctrlKey: true }), true),
+    C.sheetKeyAction(kd('e', 'KeyE'), true),
+    C.sheetKeyAction(kd('x', 'KeyX', { metaKey: true }), true),
+  ], [null, null, null, null, null, null, null]);
+  eq('non-Latin layout falls back to the physical key', C.sheetKeyAction(kd('у', 'KeyE', { ctrlKey: true }), false), 'align-center');
+  eq('key labels', [C.sheetKeyLabel('align-center', true), C.sheetKeyLabel('align-center', false), C.sheetKeyLabel('select-row', true), C.sheetKeyLabel('select-table', true)], ['⌘E', 'Ctrl+E', 'Shift+Space', '⌘A']);
+  eq('settings: shortcuts on by default, hint not shown', [C.normalizeSettings({}).sheetKeys, C.normalizeSettings({}).sheetKeysHint, C.normalizeSettings({ sheetKeys: false }).sheetKeys], [true, false, false]);
+
+
+  // Shift+Space pressed again: row -> column -> table -> row
+  const nextStep = (b, cell, lastRow, lastCol) => { const r = C.spaceStep(b, cell, lastRow, lastCol); return [r.what, r.fresh]; };
+  const boundsOf = (minRow, maxRow, minCol, maxCol) => ({ minRow, maxRow, minCol, maxCol });
+  const cursorCell = { row: 2, col: 1 };
+  eq('spaceStep: nothing selected -> row', nextStep(null, cursorCell, 3, 2), ['row', false]);
+  eq('spaceStep: own row -> column of the cell', nextStep(boundsOf(2, 2, 0, 2), cursorCell, 3, 2), ['column', true]);
+  eq('spaceStep: column -> grows to the table', nextStep(boundsOf(0, 3, 1, 1), cursorCell, 3, 2), ['row', false]);
+  eq('spaceStep: table -> row of the cell', nextStep(boundsOf(0, 3, 0, 2), cursorCell, 3, 2), ['row', true]);
+  eq('spaceStep: another row -> stays', nextStep(boundsOf(0, 0, 0, 2), cursorCell, 3, 2), ['row', false]);
+  eq('spaceStep: two full rows -> stays', nextStep(boundsOf(1, 2, 0, 2), cursorCell, 3, 2), ['row', false]);
+  eq('spaceStep: a block -> full rows', nextStep(boundsOf(1, 2, 1, 1), cursorCell, 3, 2), ['row', false]);
+  eq('spaceStep: one-row table never asks for a one-cell column', nextStep(boundsOf(0, 0, 0, 2), { row: 0, col: 1 }, 0, 2), ['row', true]);
+  eq('spaceStep: no cursor cell -> row', nextStep(boundsOf(2, 2, 0, 2), null, 3, 2), ['row', false]);
   out.push(fails ? fails + ' FAILED' : 'all passed');
   return out.join('\n');
 }
